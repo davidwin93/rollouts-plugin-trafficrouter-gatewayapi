@@ -293,6 +293,9 @@ func TestRunSuccessfully(t *testing.T) {
 		assert.Equal(t, headerName, string(rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].Matches[0].Headers[0].Name))
 		assert.Equal(t, prefixedHeaderValue, rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].Matches[0].Headers[0].Value)
 		assert.Equal(t, headerValueType, *rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].Matches[0].Headers[0].Type)
+		// Verify canary backendRef in header route has positive weight
+		assert.NotNil(t, rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].BackendRefs[0].Weight)
+		assert.Equal(t, int32(1), *rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].BackendRefs[0].Weight)
 	})
 	t.Run("SetGRPCHeaderRoute", func(t *testing.T) {
 		headerName := "X-Test"
@@ -322,6 +325,9 @@ func TestRunSuccessfully(t *testing.T) {
 		assert.Equal(t, headerName, string(rpcPluginImp.UpdatedGRPCRouteMock.Spec.Rules[1].Matches[0].Headers[0].Name))
 		assert.Equal(t, prefixedHeaderValue, rpcPluginImp.UpdatedGRPCRouteMock.Spec.Rules[1].Matches[0].Headers[0].Value)
 		assert.Equal(t, headerValueType, *rpcPluginImp.UpdatedGRPCRouteMock.Spec.Rules[1].Matches[0].Headers[0].Type)
+		// Verify canary backendRef in header route has positive weight
+		assert.NotNil(t, rpcPluginImp.UpdatedGRPCRouteMock.Spec.Rules[1].BackendRefs[0].Weight)
+		assert.Equal(t, int32(1), *rpcPluginImp.UpdatedGRPCRouteMock.Spec.Rules[1].BackendRefs[0].Weight)
 	})
 	t.Run("SetGRPCHeaderRouteWithFilters", func(t *testing.T) {
 		// Create a GRPCRoute mock with filters
@@ -558,6 +564,94 @@ func TestRunSuccessfully(t *testing.T) {
 
 		assert.Empty(t, err.Error())
 		assert.Equal(t, 1, len(rpcPluginImp.UpdatedGRPCRouteMock.Spec.Rules))
+	})
+	t.Run("SetHTTPHeaderRouteWithBackendRefFilters", func(t *testing.T) {
+		// Create HTTPRoute with per-backendRef filters on the canary service
+		httpRouteWithBackendRefFilters := mocks.HTTPRouteObj
+		httpRouteWithBackendRefFilters.Spec.Rules[0].BackendRefs[1].Filters = []gatewayv1.HTTPRouteFilter{
+			{
+				Type: gatewayv1.HTTPRouteFilterResponseHeaderModifier,
+				ResponseHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+					Set: []gatewayv1.HTTPHeader{
+						{
+							Name:  "X-Served-By",
+							Value: "canary",
+						},
+					},
+				},
+			},
+		}
+		rpcPluginImp.HTTPRouteClient = gwFake.NewSimpleClientset(&httpRouteWithBackendRefFilters).GatewayV1().HTTPRoutes(mocks.RolloutNamespace)
+
+		headerRouting := v1alpha1.SetHeaderRoute{
+			Name: mocks.ManagedRouteName,
+			Match: []v1alpha1.HeaderRoutingMatch{
+				{
+					HeaderName: "X-Canary",
+					HeaderValue: &v1alpha1.StringMatch{
+						Exact: "true",
+					},
+				},
+			},
+		}
+		rollout := newRollout(mocks.StableServiceName, mocks.CanaryServiceName, &GatewayAPITrafficRouting{
+			Namespace: mocks.RolloutNamespace,
+			HTTPRoute: mocks.HTTPRouteName,
+			ConfigMap: mocks.ConfigMapName,
+		})
+		err := pluginInstance.SetHeaderRoute(rollout, &headerRouting)
+
+		assert.Empty(t, err.Error())
+		// Verify the header route's canary backendRef preserves per-backendRef filters
+		newBackendRefFilters := rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].BackendRefs[0].Filters
+		assert.Equal(t, 1, len(newBackendRefFilters), "Header route canary backendRef should preserve per-backendRef filters")
+		assert.Equal(t, gatewayv1.HTTPRouteFilterResponseHeaderModifier, newBackendRefFilters[0].Type)
+		assert.Equal(t, "X-Served-By", string(newBackendRefFilters[0].ResponseHeaderModifier.Set[0].Name))
+		assert.Equal(t, "canary", newBackendRefFilters[0].ResponseHeaderModifier.Set[0].Value)
+	})
+	t.Run("RemoveHTTPManagedRoutesFallbackWithStaleConfigMap", func(t *testing.T) {
+		// Set up an HTTPRoute that has a stale managed header route rule
+		// (canary-only backendRef) but the ConfigMap has no tracking data
+		canaryWeight := int32(1)
+		port := gatewayv1.PortNumber(80)
+		staleHTTPRoute := mocks.HTTPRouteObj
+		staleHTTPRoute.Spec.Rules = append(staleHTTPRoute.Spec.Rules, gatewayv1.HTTPRouteRule{
+			BackendRefs: []gatewayv1.HTTPBackendRef{
+				{
+					BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{
+							Name: mocks.CanaryServiceName,
+							Port: &port,
+						},
+						Weight: &canaryWeight,
+					},
+				},
+			},
+			Matches: []gatewayv1.HTTPRouteMatch{
+				{
+					Headers: []gatewayv1.HTTPHeaderMatch{
+						{
+							Name:  "X-Canary",
+							Value: "true",
+						},
+					},
+				},
+			},
+		})
+		rpcPluginImp.HTTPRouteClient = gwFake.NewSimpleClientset(&staleHTTPRoute).GatewayV1().HTTPRoutes(mocks.RolloutNamespace)
+		// Use a fresh ConfigMap with no managed route data (simulates stale state)
+		rpcPluginImp.TestClientset = fake.NewSimpleClientset(&mocks.ConfigMapObj).CoreV1().ConfigMaps(mocks.RolloutNamespace)
+
+		rollout := newRollout(mocks.StableServiceName, mocks.CanaryServiceName, &GatewayAPITrafficRouting{
+			Namespace: mocks.RolloutNamespace,
+			HTTPRoute: mocks.HTTPRouteName,
+			ConfigMap: mocks.ConfigMapName,
+		})
+		err := pluginInstance.RemoveManagedRoutes(rollout)
+
+		assert.Empty(t, err.Error())
+		// Fallback should detect and remove the canary-only rule
+		assert.Equal(t, 1, len(rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules))
 	})
 
 	// Canceling should cause an exit

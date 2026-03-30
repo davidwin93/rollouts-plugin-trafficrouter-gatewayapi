@@ -76,7 +76,7 @@ func (r *RpcPlugin) setHTTPHeaderRoute(rollout *v1alpha1.Rollout, headerRouting 
 				Name: headerRouting.Name,
 			},
 		}
-		return r.removeHTTPManagedRoutes(managedRouteList, gatewayAPIConfig)
+		return r.removeHTTPManagedRoutes(managedRouteList, gatewayAPIConfig, rollout.Spec.Strategy.Canary.CanaryService)
 	}
 	ctx := context.TODO()
 	httpRouteClient := r.HTTPRouteClient
@@ -133,6 +133,7 @@ func (r *RpcPlugin) setHTTPHeaderRoute(rollout *v1alpha1.Rollout, headerRouting 
 			break
 		}
 	}
+	headerRouteWeight := int32(1)
 	httpHeaderRouteRule := gatewayv1.HTTPRouteRule{
 		Matches: []gatewayv1.HTTPRouteMatch{},
 		Filters: []gatewayv1.HTTPRouteFilter{},
@@ -145,9 +146,17 @@ func (r *RpcPlugin) setHTTPHeaderRoute(rollout *v1alpha1.Rollout, headerRouting 
 						Name:  canaryServiceName,
 						Port:  canaryBackendRef.Port,
 					},
+					Weight: &headerRouteWeight,
 				},
 			},
 		},
+	}
+
+	// Copy per-backendRef filters from original canary backendRef
+	if canaryBackendRef.Filters != nil {
+		for i := 0; i < len(canaryBackendRef.Filters); i++ {
+			httpHeaderRouteRule.BackendRefs[0].Filters = append(httpHeaderRouteRule.BackendRefs[0].Filters, *canaryBackendRef.Filters[i].DeepCopy())
+		}
 	}
 
 	// Copy filters from original route
@@ -277,7 +286,7 @@ func getHTTPHeaderRouteRuleList(headerRouting *v1alpha1.SetHeaderRoute) ([]gatew
 	return httpHeaderRouteRuleList, pluginTypes.RpcError{}
 }
 
-func (r *RpcPlugin) removeHTTPManagedRoutes(managedRouteNameList []v1alpha1.MangedRoutes, gatewayAPIConfig *GatewayAPITrafficRouting) pluginTypes.RpcError {
+func (r *RpcPlugin) removeHTTPManagedRoutes(managedRouteNameList []v1alpha1.MangedRoutes, gatewayAPIConfig *GatewayAPITrafficRouting, canaryServiceName string) pluginTypes.RpcError {
 	ctx := context.TODO()
 	httpRouteClient := r.HTTPRouteClient
 	clientset := r.TestClientset
@@ -315,7 +324,21 @@ func (r *RpcPlugin) removeHTTPManagedRoutes(managedRouteNameList []v1alpha1.Mang
 		managedRouteName := managedRoute.Name
 		_, isOk := managedRouteMap[managedRouteName]
 		if !isOk {
-			r.LogCtx.Logger.Info(fmt.Sprintf("%s is not in httpHeaderManagedRouteMap", managedRouteName))
+			// Fallback: when ConfigMap is stale or missing, scan for canary-only
+			// rules that are likely orphaned managed header routes
+			if canaryServiceName != "" {
+				for i := len(httpRouteRuleList) - 1; i >= 0; i-- {
+					if isHTTPCanaryOnlyRule(httpRouteRuleList[i], canaryServiceName) {
+						r.LogCtx.Logger.Info(fmt.Sprintf("%s not in configmap; removing canary-only rule at index %d", managedRouteName, i))
+						httpRouteRuleList = slices.Delete(httpRouteRuleList, i, i+1)
+						isHTTPRouteRuleListChanged = true
+						break
+					}
+				}
+			}
+			if !isHTTPRouteRuleListChanged {
+				r.LogCtx.Logger.Info(fmt.Sprintf("%s is not in httpHeaderManagedRouteMap", managedRouteName))
+			}
 			continue
 		}
 		isHTTPRouteRuleListChanged = true
@@ -468,4 +491,16 @@ func (r *HTTPBackendRef) GetName() string {
 
 func (r HTTPRoute) GetName() string {
 	return r.Name
+}
+
+func isHTTPCanaryOnlyRule(rule gatewayv1.HTTPRouteRule, canaryServiceName string) bool {
+	if len(rule.BackendRefs) == 0 {
+		return false
+	}
+	for _, ref := range rule.BackendRefs {
+		if string(ref.Name) != canaryServiceName {
+			return false
+		}
+	}
+	return true
 }
