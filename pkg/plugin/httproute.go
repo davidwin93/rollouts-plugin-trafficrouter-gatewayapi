@@ -32,25 +32,48 @@ func (r *RpcPlugin) setHTTPRouteWeight(rollout *v1alpha1.Rollout, desiredWeight 
 	}
 	canaryServiceName := rollout.Spec.Strategy.Canary.CanaryService
 	stableServiceName := rollout.Spec.Strategy.Canary.StableService
-	routeRuleList := HTTPRouteRuleList(httpRoute.Spec.Rules)
-	canaryBackendRefs, err := getBackendRefs(canaryServiceName, routeRuleList)
-	if err != nil {
-		return pluginTypes.RpcError{
-			ErrorString: err.Error(),
-		}
-	}
-	for _, ref := range canaryBackendRefs {
-		ref.Weight = &desiredWeight
-	}
-	stableBackendRefs, err := getBackendRefs(stableServiceName, routeRuleList)
-	if err != nil {
-		return pluginTypes.RpcError{
-			ErrorString: err.Error(),
-		}
-	}
 	restWeight := 100 - desiredWeight
-	for _, ref := range stableBackendRefs {
-		ref.Weight = &restWeight
+	canaryFound := false
+	stableFound := false
+	// Only modify weights in rules containing both canary and stable backendRefs
+	// (traffic-splitting rules). Managed header route rules contain only the canary
+	// backendRef and must not have their weight overwritten.
+	for i := range httpRoute.Spec.Rules {
+		rule := &httpRoute.Spec.Rules[i]
+		hasCanary := false
+		hasStable := false
+		for j := range rule.BackendRefs {
+			name := string(rule.BackendRefs[j].Name)
+			if name == canaryServiceName {
+				hasCanary = true
+			}
+			if name == stableServiceName {
+				hasStable = true
+			}
+		}
+		if !hasCanary || !hasStable {
+			continue
+		}
+		for j := range rule.BackendRefs {
+			name := string(rule.BackendRefs[j].Name)
+			if name == canaryServiceName {
+				rule.BackendRefs[j].Weight = &desiredWeight
+				canaryFound = true
+			} else if name == stableServiceName {
+				rule.BackendRefs[j].Weight = &restWeight
+				stableFound = true
+			}
+		}
+	}
+	if !canaryFound {
+		return pluginTypes.RpcError{
+			ErrorString: BackendRefWasNotFoundInHTTPRouteError,
+		}
+	}
+	if !stableFound {
+		return pluginTypes.RpcError{
+			ErrorString: BackendRefWasNotFoundInHTTPRouteError,
+		}
 	}
 	err = HandleExperiment(ctx, r.Clientset, r.GatewayAPIClientset, r.LogCtx, rollout, httpRoute, additionalDestinations)
 	if err != nil {

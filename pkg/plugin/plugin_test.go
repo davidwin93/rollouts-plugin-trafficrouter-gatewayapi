@@ -297,6 +297,26 @@ func TestRunSuccessfully(t *testing.T) {
 		assert.NotNil(t, rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].BackendRefs[0].Weight)
 		assert.Equal(t, int32(1), *rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].BackendRefs[0].Weight)
 	})
+	t.Run("SetWeightDoesNotClobberHTTPHeaderRouteWeight", func(t *testing.T) {
+		// After SetHeaderRoute creates a header route rule with weight=1 on canary,
+		// calling SetWeight(0) must NOT overwrite the header route's canary weight.
+		// Use the route state left by the previous SetHTTPHeaderRoute test (2 rules).
+		rpcPluginImp.HTTPRouteClient = gwFake.NewSimpleClientset(rpcPluginImp.UpdatedHTTPRouteMock).GatewayV1().HTTPRoutes(mocks.RolloutNamespace)
+
+		rollout := newRollout(mocks.StableServiceName, mocks.CanaryServiceName, &GatewayAPITrafficRouting{
+			Namespace: mocks.RolloutNamespace,
+			HTTPRoute: mocks.HTTPRouteName,
+		})
+		err := pluginInstance.SetWeight(rollout, 0, []v1alpha1.WeightDestination{})
+
+		assert.Empty(t, err.Error())
+		// Rule 0 (traffic-split): canary=0, stable=100
+		assert.Equal(t, int32(0), *rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[0].BackendRefs[1].Weight)
+		assert.Equal(t, int32(100), *rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[0].BackendRefs[0].Weight)
+		// Rule 1 (header route): canary weight must still be 1, not 0
+		assert.Equal(t, int32(1), *rpcPluginImp.UpdatedHTTPRouteMock.Spec.Rules[1].BackendRefs[0].Weight,
+			"SetWeight must not overwrite the header route's canary weight")
+	})
 	t.Run("SetGRPCHeaderRoute", func(t *testing.T) {
 		headerName := "X-Test"
 		headerValue := "test"
