@@ -174,7 +174,7 @@ func (r *RpcPlugin) RemoveManagedRoutes(rollout *v1alpha1.Rollout) pluginTypes.R
 				return pluginTypes.RpcError{}
 			}
 			gatewayAPIConfig.HTTPRoute = route.Name
-			return r.removeHTTPManagedRoutes(rollout.Spec.Strategy.Canary.TrafficRouting.ManagedRoutes, gatewayAPIConfig)
+			return r.removeHTTPManagedRoutes(rollout.Spec.Strategy.Canary.TrafficRouting.ManagedRoutes, gatewayAPIConfig, rollout.Spec.Strategy.Canary.CanaryService)
 		})
 		if rpcError.HasError() {
 			gatewayAPIConfig.ConfigMapRWMutex.Unlock()
@@ -190,7 +190,7 @@ func (r *RpcPlugin) RemoveManagedRoutes(rollout *v1alpha1.Rollout) pluginTypes.R
 				return pluginTypes.RpcError{}
 			}
 			gatewayAPIConfig.GRPCRoute = route.Name
-			return r.removeGRPCManagedRoutes(rollout.Spec.Strategy.Canary.TrafficRouting.ManagedRoutes, gatewayAPIConfig)
+			return r.removeGRPCManagedRoutes(rollout.Spec.Strategy.Canary.TrafficRouting.ManagedRoutes, gatewayAPIConfig, rollout.Spec.Strategy.Canary.CanaryService)
 		})
 		if rpcError.HasError() {
 			gatewayAPIConfig.ConfigMapRWMutex.Unlock()

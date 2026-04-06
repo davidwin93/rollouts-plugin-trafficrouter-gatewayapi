@@ -32,25 +32,48 @@ func (r *RpcPlugin) setGRPCRouteWeight(rollout *v1alpha1.Rollout, desiredWeight 
 	}
 	canaryServiceName := rollout.Spec.Strategy.Canary.CanaryService
 	stableServiceName := rollout.Spec.Strategy.Canary.StableService
-	routeRuleList := GRPCRouteRuleList(grpcRoute.Spec.Rules)
-	canaryBackendRefs, err := getBackendRefs(canaryServiceName, routeRuleList)
-	if err != nil {
-		return pluginTypes.RpcError{
-			ErrorString: err.Error(),
-		}
-	}
-	for _, ref := range canaryBackendRefs {
-		ref.Weight = &desiredWeight
-	}
-	stableBackendRefs, err := getBackendRefs(stableServiceName, routeRuleList)
-	if err != nil {
-		return pluginTypes.RpcError{
-			ErrorString: err.Error(),
-		}
-	}
 	restWeight := 100 - desiredWeight
-	for _, ref := range stableBackendRefs {
-		ref.Weight = &restWeight
+	canaryFound := false
+	stableFound := false
+	// Only modify weights in rules containing both canary and stable backendRefs
+	// (traffic-splitting rules). Managed header route rules contain only the canary
+	// backendRef and must not have their weight overwritten.
+	for i := range grpcRoute.Spec.Rules {
+		rule := &grpcRoute.Spec.Rules[i]
+		hasCanary := false
+		hasStable := false
+		for j := range rule.BackendRefs {
+			name := string(rule.BackendRefs[j].Name)
+			if name == canaryServiceName {
+				hasCanary = true
+			}
+			if name == stableServiceName {
+				hasStable = true
+			}
+		}
+		if !hasCanary || !hasStable {
+			continue
+		}
+		for j := range rule.BackendRefs {
+			name := string(rule.BackendRefs[j].Name)
+			if name == canaryServiceName {
+				rule.BackendRefs[j].Weight = &desiredWeight
+				canaryFound = true
+			} else if name == stableServiceName {
+				rule.BackendRefs[j].Weight = &restWeight
+				stableFound = true
+			}
+		}
+	}
+	if !canaryFound {
+		return pluginTypes.RpcError{
+			ErrorString: BackendRefWasNotFoundInGRPCRouteError,
+		}
+	}
+	if !stableFound {
+		return pluginTypes.RpcError{
+			ErrorString: BackendRefWasNotFoundInGRPCRouteError,
+		}
 	}
 	ensureInProgressLabel(grpcRoute, desiredWeight, gatewayAPIConfig)
 	updatedGRPCRoute, err := grpcRouteClient.Update(ctx, grpcRoute, metav1.UpdateOptions{})
@@ -72,7 +95,7 @@ func (r *RpcPlugin) setGRPCHeaderRoute(rollout *v1alpha1.Rollout, headerRouting 
 				Name: headerRouting.Name,
 			},
 		}
-		return r.removeGRPCManagedRoutes(managedRouteList, gatewayAPIConfig)
+		return r.removeGRPCManagedRoutes(managedRouteList, gatewayAPIConfig, rollout.Spec.Strategy.Canary.CanaryService)
 	}
 	ctx := context.TODO()
 	grpcRouteClient := r.GRPCRouteClient
@@ -129,6 +152,7 @@ func (r *RpcPlugin) setGRPCHeaderRoute(rollout *v1alpha1.Rollout, headerRouting 
 			break
 		}
 	}
+	headerRouteWeight := int32(1)
 	grpcHeaderRouteRule := gatewayv1.GRPCRouteRule{
 		Matches: []gatewayv1.GRPCRouteMatch{},
 		Filters: []gatewayv1.GRPCRouteFilter{},
@@ -141,9 +165,17 @@ func (r *RpcPlugin) setGRPCHeaderRoute(rollout *v1alpha1.Rollout, headerRouting 
 						Name:  canaryServiceName,
 						Port:  canaryBackendRef.Port,
 					},
+					Weight: &headerRouteWeight,
 				},
 			},
 		},
+	}
+
+	// Copy per-backendRef filters from original canary backendRef
+	if canaryBackendRef.Filters != nil {
+		for i := 0; i < len(canaryBackendRef.Filters); i++ {
+			grpcHeaderRouteRule.BackendRefs[0].Filters = append(grpcHeaderRouteRule.BackendRefs[0].Filters, *canaryBackendRef.Filters[i].DeepCopy())
+		}
 	}
 
 	// Copy filters from original route
@@ -278,7 +310,7 @@ func getGRPCHeaderRouteRuleList(headerRouting *v1alpha1.SetHeaderRoute) ([]gatew
 	return grpcHeaderRouteRuleList, pluginTypes.RpcError{}
 }
 
-func (r *RpcPlugin) removeGRPCManagedRoutes(managedRouteNameList []v1alpha1.MangedRoutes, gatewayAPIConfig *GatewayAPITrafficRouting) pluginTypes.RpcError {
+func (r *RpcPlugin) removeGRPCManagedRoutes(managedRouteNameList []v1alpha1.MangedRoutes, gatewayAPIConfig *GatewayAPITrafficRouting, canaryServiceName string) pluginTypes.RpcError {
 	ctx := context.TODO()
 	grpcRouteClient := r.GRPCRouteClient
 	clientset := r.TestClientset
@@ -316,7 +348,21 @@ func (r *RpcPlugin) removeGRPCManagedRoutes(managedRouteNameList []v1alpha1.Mang
 		managedRouteName := managedRoute.Name
 		_, isOk := managedRouteMap[managedRouteName]
 		if !isOk {
-			r.LogCtx.Logger.Infof("%s is not in grpcHeaderManagedRouteMap", managedRouteName)
+			// Fallback: when ConfigMap is stale or missing, scan for canary-only
+			// rules that are likely orphaned managed header routes
+			if canaryServiceName != "" {
+				for i := len(grpcRouteRuleList) - 1; i >= 0; i-- {
+					if isGRPCCanaryOnlyRule(grpcRouteRuleList[i], canaryServiceName) {
+						r.LogCtx.Logger.Infof("%s not in configmap; removing canary-only rule at index %d", managedRouteName, i)
+						grpcRouteRuleList = slices.Delete(grpcRouteRuleList, i, i+1)
+						isGRPCRouteRuleListChanged = true
+						break
+					}
+				}
+			}
+			if !isGRPCRouteRuleListChanged {
+				r.LogCtx.Logger.Infof("%s is not in grpcHeaderManagedRouteMap", managedRouteName)
+			}
 			continue
 		}
 		isGRPCRouteRuleListChanged = true
@@ -469,4 +515,16 @@ func (r *GRPCBackendRef) GetName() string {
 
 func (r GRPCRoute) GetName() string {
 	return r.Name
+}
+
+func isGRPCCanaryOnlyRule(rule gatewayv1.GRPCRouteRule, canaryServiceName string) bool {
+	if len(rule.BackendRefs) == 0 {
+		return false
+	}
+	for _, ref := range rule.BackendRefs {
+		if string(ref.Name) != canaryServiceName {
+			return false
+		}
+	}
+	return true
 }
